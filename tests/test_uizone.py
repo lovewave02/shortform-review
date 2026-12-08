@@ -126,9 +126,10 @@ class UIZoneIntegrationTests(unittest.TestCase):
             "ten-bit.mkv": (["-f", "lavfi", "-i", "color=c=0x101010:s=64x128:r=10:d=1",
                              "-vf", "drawbox=x=0:y=110:w=64:h=18:c=0x212121:t=fill",
                              "-c:v", "ffv1", "-pix_fmt", "yuv420p10le"], "clean"),
-            # Only the last row of an odd-height 4:2:0 frame is bright.
+            # Only the last row of an odd-height 4:2:0 frame is bright. geq, not
+            # drawbox: FFmpeg 6.1 drawbox leaves that last row unpainted.
             "odd.mkv": (["-f", "lavfi", "-i", "color=c=black:s=100x101:r=10:d=1",
-                         "-vf", "drawbox=x=0:y=100:w=100:h=1:c=white:t=fill",
+                         "-vf", "format=yuv420p,geq=lum='if(eq(Y,H-1),235,16)':cb=128:cr=128",
                          "-c:v", "ffv1", "-pix_fmt", "yuv420p"], "needs_review"),
         }
         for name, (args, state) in cases.items():
