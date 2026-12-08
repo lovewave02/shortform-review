@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 from typing import Any
 
 from .models import MediaInfo, ReviewOptions
@@ -153,6 +154,58 @@ def parse_silence(output: str, duration: float, minimum: float) -> list[tuple[fl
     return _parse_spans(output, "silence", duration, minimum)
 
 
+def parse_ui_zone(output: str, duration: float, minimum: float, min_range: float,
+                  expected_frames: int | None = None) -> list[tuple[float, float]]:
+    """Group frames whose band luma spread reaches min_range into intervals.
+
+    Each frame holds until the next frame's time; the last one until decoded EOF.
+    Every decoded frame must carry a complete YMIN/YMAX record, or the check fails.
+    """
+    frames: list[tuple[float, float]] = []
+    time: float | None = None
+    low: float | None = None
+    pending = False
+    for line in output.splitlines():
+        match = re.match(r"^frame:\d+\s+pts:\S+\s+pts_time:(\S+)", line)
+        if match:
+            if pending:
+                raise MediaError("The uizone detector returned an incomplete frame record.")
+            time, low, pending = _span(match[1], match[1])[0], None, True
+        elif line.startswith("lavfi.signalstats.YMIN="):
+            if not pending or low is not None:
+                raise MediaError("The uizone detector returned statistics without a frame time.")
+            low = _span(line.split("=", 1)[1], line.split("=", 1)[1])[0]
+        elif line.startswith("lavfi.signalstats.YMAX="):
+            if not pending or time is None or low is None:
+                raise MediaError("The uizone detector returned statistics without a frame time.")
+            high = _span(line.split("=", 1)[1], line.split("=", 1)[1])[0]
+            frames.append((time, high - low))
+            time, low, pending = None, None, False
+    if pending:
+        raise MediaError("The uizone detector returned an incomplete frame record.")
+    if not frames:
+        raise MediaError("The uizone detector returned no frame statistics.")
+    if expected_frames is not None and len(frames) != expected_frames:
+        raise MediaError(f"The uizone detector measured {len(frames)} of {expected_frames} decoded frames.")
+    # Stable by time only; a frame sharing a timestamp with a later one is never
+    # displayed, so the last frame in decode order decides that moment.
+    frames.sort(key=lambda frame: frame[0])
+    frames = [frame for number, frame in enumerate(frames)
+              if number + 1 == len(frames) or frames[number + 1][0] != frame[0]]
+    spans: list[tuple[float, float]] = []
+    start: float | None = None
+    for number, (moment, spread) in enumerate(frames):
+        following = frames[number + 1][0] if number + 1 < len(frames) else max(duration, moment)
+        if spread >= min_range and start is None:
+            start = moment
+        if start is not None and (spread < min_range or number + 1 == len(frames)):
+            end = following if spread >= min_range else moment
+            if end - start + 0.001 >= minimum:
+                spans.append((start, end))
+            start = None
+    return spans
+
+
 def _decoded_duration(output: str, detector: str) -> float:
     """Read actual decoded packet ends, not version-dependent progress times.
 
@@ -192,11 +245,11 @@ def _decoded_duration(output: str, detector: str) -> float:
         duration = maximum_end * time_base[0] / time_base[1]
     except (ValueError, OverflowError) as error:
         raise MediaError("ffmpeg did not confirm valid decoded packet timing.") from error
-    expected_type = "video" if detector == "black" else "audio"
+    expected_type = "audio" if detector == "silence" else "video"
     if (progress.get("progress") != "end" or media_type != expected_type
             or not math.isfinite(duration) or duration <= 0):
         raise MediaError("ffmpeg did not confirm a complete, nonempty decoded stream.")
-    if detector == "black" and frames <= 0:
+    if expected_type == "video" and frames <= 0:
         raise MediaError("ffmpeg decoded no video frames.")
     return duration
 
@@ -215,6 +268,14 @@ def detect(path: Path, detector: str, info: MediaInfo, options: ReviewOptions,
                  "blackdetect=d=0:pix_th=0.1:pic_th=0.98,"
                  "metadata=mode=print:file=-", "-c:v", "wrapped_avframe",
                  "-fps_mode", "passthrough", "-enc_time_base:v", "-1"]
+    elif detector == "uizone":
+        # gray first: 8-bit luma for any input bit depth, and per-row cropping
+        # that keeps the last row of odd-height 4:2:0 video. No commas in expressions.
+        top = f"trunc(ih*{options.ui_zone_top!r})"
+        argv += ["-map", "0:v:0", "-an", "-sn", "-dn", "-vf",
+                 f"format=gray,crop=w=iw:h=ih-{top}:x=0:y={top},signalstats,"
+                 "metadata=mode=print:file=-", "-c:v", "wrapped_avframe",
+                 "-fps_mode", "passthrough", "-enc_time_base:v", "-1"]
     elif detector == "silence" and info.audio_duration_seconds is not None:
         argv += ["-map", "0:a:0", "-vn", "-sn", "-dn", "-af",
                  f"silencedetect=noise={options.silence_db:g}dB:d={options.min_silence_duration:g},"
@@ -223,11 +284,27 @@ def detect(path: Path, detector: str, info: MediaInfo, options: ReviewOptions,
         raise MediaError("The requested detector has no supported input stream.")
     # framecrc keeps only packet timing and a checksum, not media payloads.
     # wrapped_avframe avoids re-encoding video; PCM exposes audio sample counts.
-    argv += ["-f", "framecrc", "-"]
-    result = _run(argv, options.timeout)
-    if result.returncode != 0 or result.stderr.strip():
-        raise MediaError(f"ffmpeg {detector} analysis failed (exit code {result.returncode}); decoding was not verified.")
-    decoded_duration = _decoded_duration(result.stdout, detector)
+    # Detector metadata stays on stdout. Progress and framecrc go to private
+    # files: on shared stdout their buffered writes could split metadata lines.
+    try:
+        with tempfile.TemporaryDirectory(prefix="shortform-review-") as private:
+            progress, packets = Path(private) / "progress.txt", Path(private) / "packets.crc"
+            argv[argv.index("pipe:1")] = str(progress)
+            argv += ["-f", "framecrc", str(packets)]
+            result = _run(argv, options.timeout)
+            if result.returncode != 0 or result.stderr.strip():
+                raise MediaError(f"ffmpeg {detector} analysis failed (exit code {result.returncode}); decoding was not verified.")
+            try:
+                evidence = progress.read_text(encoding="utf-8") + "\n" + packets.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as error:
+                raise MediaError("ffmpeg did not leave readable decode evidence.") from error
+    except OSError as error:
+        raise MediaError(f"A private temporary folder for {detector} decode evidence was unavailable.") from error
+    decoded_duration = _decoded_duration(evidence, detector)
+    if detector == "uizone":
+        frames = dict(line.split("=", 1) for line in evidence.splitlines() if line.startswith("frame=")).get("frame")
+        return parse_ui_zone(result.stdout, min(decoded_duration, info.video_duration_seconds),
+                             options.min_ui_zone_duration, options.ui_zone_min_range, int(frames))
     if detector == "black":
         return parse_black(result.stdout, min(decoded_duration, info.video_duration_seconds), options.min_black_duration)
     return parse_silence(result.stdout, min(decoded_duration, info.audio_duration_seconds), options.min_silence_duration)

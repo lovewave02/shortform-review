@@ -15,6 +15,8 @@ python3 <this skill>/scripts/postexport_review.py <final.mp4> \
 
 ## 결과 읽기
 
+하단 띠를 일부러 비워 두는 틀은 `--detect black,silence,uizone`을 넘긴다. `--ui-zone-top`(기본 0.8)은 틀의 빈 띠 시작 높이 비율이다. 요청하지 않은 검출기는 `follow_up`의 범위 누락으로 올리지 않는다.
+
 출력 JSON 한 줄과 `summary_path`의 요약 파일을 읽는다.
 
 | 종료 | status | 의미와 행동 |
@@ -22,5 +24,7 @@ python3 <this skill>/scripts/postexport_review.py <final.mp4> \
 | 0 | `PASS_REVIEW_COMPLETE` | 검사가 끝까지 실행됨. `state`가 `needs_review`이면 후보 목록을 QA 보고에 붙인다. 후보는 사람이 `report.html`의 `Play ±1 s`로 확인할 목록이며 export 실패가 아니다. `clean`도 게시 승인이 아니다. |
 | 2 | `HOLD_REVIEW_INCOMPLETE` | 일부 검사가 실패함. `errors`를 그대로 보고한다. 같은 명령을 반복하지 말고 입력·FFmpeg 상태를 먼저 본다. |
 | 2 | `HOLD_REVIEW_NOT_RUN` | 실행 파일이 없거나 보고서가 생기지 않음. `reason`을 보고하고 도구 설치 상태를 확인한다. |
+
+후보의 `media_edge`가 `end`면 해당 스트림(무음은 오디오, 화면은 비디오) 끝 꼬리(엔딩 여백일 수 있음), `whole`이면 해당 스트림 전체에 걸친 구간이다(오디오 전체 무음 등, 엔딩 여백으로 보지 않는다). `media.ui_zone`은 쇼츠 UI가 덮는 하단 띠에서 밝기 차이가 감지됐다는 후보다. 프레임에서 글자·그림인지 확인하고, 그 띠를 비우기로 한 틀이면 업로드 전에 처리한다.
 
 종료 2는 검사 도구의 HOLD다. 기존 제작 QA·업로드 게이트의 판정을 바꾸지 않으며, 사용자에게 알리지 않고 넘어가지도 않는다. 보고에는 `status`, `state`, `candidates_by_rule`, 자막 검사 실행 여부, `report_html` 경로를 적는다.

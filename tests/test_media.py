@@ -77,15 +77,20 @@ class DetectorParsingTests(unittest.TestCase):
 
     def test_inflated_metadata_does_not_extend_decoded_eof(self):
         info = media.MediaInfo("avi", 100, 100, None, 0, None, "stream", None)
-        output = "#tb 0: 1/1000\n#media_type 0: video\n0, 0, 0, 1000, 416, 0x00000000\nlavfi.black_start=0\nframe=1\nout_time_us=100000000\nprogress=end\n"
-        result = subprocess.CompletedProcess([], 0, output, "")
-        with patch.object(media, "_tool", return_value="ffmpeg"), patch.object(media, "_run", return_value=result) as run:
+        def fake_run(argv, timeout):
+            # Decode evidence goes to private files; detector metadata stays on stdout.
+            Path(argv[argv.index("-progress") + 1]).write_text("frame=1\nout_time_us=100000000\nprogress=end\n")
+            Path(argv[-1]).write_text("#tb 0: 1/1000\n#media_type 0: video\n0, 0, 0, 1000, 416, 0x00000000\n")
+            return subprocess.CompletedProcess(argv, 0, "lavfi.black_start=0\n", "")
+        with patch.object(media, "_tool", return_value="ffmpeg"), patch.object(media, "_run", side_effect=fake_run) as run:
             spans = media.detect(Path("/synthetic/short.mp4"), "black", info, ReviewOptions(), {"ffmpeg": "test"})
         self.assertEqual(spans, [(0.0, 1.0)])
         argv = run.call_args.args[0]
         self.assertEqual(argv[argv.index("-fps_mode") + 1], "passthrough")
         self.assertEqual(argv[argv.index("-enc_time_base:v") + 1], "-1")
-        self.assertEqual(argv[-3:], ["-f", "framecrc", "-"])
+        self.assertEqual(argv[-3:-1], ["-f", "framecrc"])
+        self.assertNotIn("pipe:1", argv)
+        self.assertNotEqual(argv[-1], "-")
 
 
 class ProbeTests(unittest.TestCase):

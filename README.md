@@ -8,7 +8,7 @@ This is an early tool being improved through real video-production use. It does 
 
 ## Install
 
-Requires Python 3.10+ and `ffprobe` on PATH. Optional black/silence analysis also requires `ffmpeg`. Use FFmpeg 6.1 or newer and install it separately using your platform's package manager.
+Requires Python 3.10+ and `ffprobe` on PATH. Optional black/silence/UI-zone analysis also requires `ffmpeg`. Use FFmpeg 6.1 or newer and install it separately using your platform's package manager.
 
 ```sh
 git clone https://github.com/lovewave02/shortform-review.git
@@ -31,7 +31,7 @@ shortform-review final.mp4 --srt captions.srt --out .local-runs/full-review --de
 
 Each output directory must be new, and its parent must already exist. Open the generated HTML report, choose the matching local video in its player, and use **Seek** to jump to a candidate or **Play ±1 s** to hear and see it with one second of context on each side; playback stops automatically after the window. A manual pause, Seek, or a timeline jump outside that window cancels the automatic stop. JSON provides the same findings for scripts. Media and subtitle text are not copied into the report. Reports still contain filenames, hashes, and analysis results: keep them local unless you have reviewed their contents for sharing.
 
-The default run inspects video metadata and, when supplied, UTF-8 SRT structure and timing. Black and silence detectors are opt-in. A run without SRT does not check subtitles. Burned-in captions are not extracted or checked. `.local-runs/` is gitignored; use a different run directory for each review.
+The default run inspects video metadata and, when supplied, UTF-8 SRT structure and timing. Black, silence, and UI-zone detectors are opt-in. A run without SRT does not check subtitles. Burned-in captions are not extracted or checked. `.local-runs/` is gitignored; use a different run directory for each review.
 
 | Check | Candidates or failures |
 | --- | --- |
@@ -40,8 +40,11 @@ The default run inspects video metadata and, when supplied, UTF-8 SRT structure 
 | SRT content structure | Duplicate indices and empty cue text |
 | Black detection | Near-black intervals lasting at least 0.5 s; change with `--min-black-duration` |
 | Silence detection | Audio below −35 dB for at least 0.5 s; change with `--silence-db` and `--min-silence-duration` |
+| UI-zone detection (`uizone`) | Visible detail (8-bit luma max−min ≥ 32) for at least 0.5 s in the bottom band from 80% of the frame height, where Shorts-style players draw the channel name and title; change with `--ui-zone-top`, `--ui-zone-min-range`, `--min-ui-zone-duration` |
 
 When an SRT is checked completely, each silence candidate also records `subtitle_context`: `spans_cue_boundary` (a cue starts or ends inside the interval, typical of a pause between lines), `between_cues`, `within_cue` (a caption is shown throughout; check for an audio dropout), or `outside_cues` (outside all positive-duration cues). This is a triage hint only: candidates are never removed, and the review state is unchanged. Report schema 1.1 adds this field; earlier fields are unchanged.
+
+`uizone` is for layouts that deliberately keep a bottom band empty. It flags any visible text or picture there; it does not read text, cannot see the real platform overlay, and will flag full-frame footage by design. Report schema 1.2 adds the `uizone` options and a `media_edge` hint on media findings: `start`, `end`, or `whole` when an interval touches the first or last 0.05 s of its stream (for example an outro's tail silence). Like `subtitle_context`, it never removes or downgrades a candidate.
 
 | Exit | State | Meaning |
 | --- | --- | --- |
@@ -76,6 +79,8 @@ Reports bind inputs to SHA-256 hashes and record effective settings and check co
 4. Create a new report after the change. Compare input hashes, settings, and coverage before comparing findings.
 
 To run the review automatically after each export in your own pipeline, call `skills/shortform-review-manager/scripts/postexport_review.py <final.mp4> [--srt <srt>] --runs-root <private-dir>`. It writes a new run folder with the reports plus a sibling `<run>.summary.json`, never overwriting earlier runs, and exits 0 when the review ran completely (candidates included) or 2 when it was incomplete or could not run.
+
+The stdout JSON includes `srt_supplied` and `follow_up`; `checks` is included when a report produced it. These fields are also saved when the summary can be written. Carry these fields into production QA notes: `review_candidates_in_report_html` requires candidate review; `review_skipped_check:<name>` calls out missing coverage; `resolve_incomplete_review` requires investigating an execution failure. These are pending actions, not automatic judgments. An empty list is not editorial approval. Supply the matching final SRT when available; otherwise disclose the skipped subtitle check. SRT checks inspect subtitle structure and timing, never burned-in subtitle pixels, whether or not an SRT is supplied. Exit 0 can coexist with skipped checks; inspect coverage separately.
 
 The bundled [shortform-review-manager skill](skills/shortform-review-manager/SKILL.md) supports this workflow in Korean. Link that directory into your agent's skill directory to use it; do not copy production assets into this repository.
 

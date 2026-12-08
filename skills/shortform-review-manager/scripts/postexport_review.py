@@ -65,7 +65,10 @@ def summarize(report: dict, exit_code: int, out: Path) -> dict:
     findings = report.get("findings", [])
     by_rule: dict[str, int] = {}
     contexts: dict[str, int] = {}
+    edges: dict[str, int] = {}
     for finding in findings:
+        if finding.get("media_edge"):
+            edges[finding["media_edge"]] = edges.get(finding["media_edge"], 0) + 1
         by_rule[finding["rule"]] = by_rule.get(finding["rule"], 0) + 1
         if finding.get("subtitle_context"):
             contexts[finding["subtitle_context"]] = contexts.get(finding["subtitle_context"], 0) + 1
@@ -88,8 +91,9 @@ def summarize(report: dict, exit_code: int, out: Path) -> dict:
         "errors": errors,
         "candidates_by_rule": by_rule,
         "silence_subtitle_context": contexts,
+        "media_edge": edges,
         "candidates": [
-            {key: finding.get(key) for key in ("id", "rule", "start_seconds", "end_seconds", "subtitle_context")}
+            {key: finding.get(key) for key in ("id", "rule", "start_seconds", "end_seconds", "subtitle_context", "media_edge")}
             for finding in findings
         ],
         "note": "Candidates need human review (use Play ±1 s in report.html). "
@@ -105,6 +109,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="private folder for review runs; created if missing, never inside a public repo")
     parser.add_argument("--label", help="run folder prefix (default: video file stem)")
     parser.add_argument("--detect", default="black,silence", help="detectors to run (default: black,silence)")
+    parser.add_argument("--ui-zone-top", help="with uizone in --detect: band start as a fraction of frame height")
     parser.add_argument("--timeout", default="120", help="per-command timeout passed to shortform-review")
     parser.add_argument("--bin", help="shortform-review executable")
     args = parser.parse_args(argv)
@@ -113,7 +118,9 @@ def main(argv: list[str] | None = None) -> int:
         args.runs_root.mkdir(parents=True, exist_ok=True)
         out, summary_path = reserve_run(args.runs_root, args.label or args.video.stem)
     except OSError as error:
-        print(json.dumps({"status": NOT_RUN, "reason": f"cannot prepare runs root: {type(error).__name__}: {error}"}))
+        print(json.dumps({"status": NOT_RUN, "srt_supplied": args.srt is not None,
+                          "follow_up": ["resolve_incomplete_review"],
+                          "reason": f"cannot prepare runs root: {type(error).__name__}: {error}"}))
         return 2
     try:
         cli = find_cli(args.bin)
@@ -126,6 +133,8 @@ def main(argv: list[str] | None = None) -> int:
         command = [cli, str(args.video), "--out", str(out), "--detect", args.detect, "--timeout", args.timeout]
         if args.srt is not None:
             command[2:2] = ["--srt", str(args.srt)]
+        if args.ui_zone_top is not None:
+            command += ["--ui-zone-top", args.ui_zone_top]
         try:
             result = subprocess.run(command, capture_output=True, text=True, timeout=3600)
             report_path = out / "report.json"
@@ -137,14 +146,30 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as error:
             summary = {"status": NOT_RUN, "reason": f"{type(error).__name__}: {error}"}
     summary["srt_supplied"] = args.srt is not None
+    # Completion describes tool execution, not resolution of candidates or
+    # coverage gaps. Keep those obligations visible to stdout-only callers.
+    follow_up = []
+    if summary["status"] != COMPLETE:
+        follow_up.append("resolve_incomplete_review")
+    if summary.get("candidates_by_rule"):
+        follow_up.append("review_candidates_in_report_html")
+    # An opt-in detector the caller did not request is a choice, not a coverage gap.
+    unrequested = {"black", "silence", "uizone"} - {part.strip() for part in args.detect.split(",")}
+    for name, status in summary.get("checks", {}).items():
+        if status == "skipped" and name not in unrequested:
+            follow_up.append(f"review_skipped_check:{name}")
+    summary["follow_up"] = follow_up
     summary["summary_path"] = str(summary_path)
     line = {key: summary.get(key) for key in
-            ("status", "state", "candidates_by_rule", "errors", "report_html", "summary_path", "reason")
+            ("status", "state", "candidates_by_rule", "checks", "srt_supplied", "follow_up",
+             "errors", "report_html", "summary_path", "reason")
             if key in summary}
     try:
         summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     except OSError as error:
         summary["status"] = line["status"] = NOT_RUN
+        if "resolve_incomplete_review" not in follow_up:
+            follow_up.insert(0, "resolve_incomplete_review")
         line["reason"] = f"cannot write summary: {type(error).__name__}: {error}"
     print(json.dumps(line, ensure_ascii=False))
     return 0 if summary["status"] == COMPLETE else 2

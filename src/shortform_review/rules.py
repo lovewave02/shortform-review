@@ -51,3 +51,15 @@ def subtitle_context(start: float, end: float, cues: list[Cue]) -> str:
     if any(cue.end < start for cue in timed) and any(cue.start > end for cue in timed):
         return "between_cues"
     return "outside_cues"
+
+
+MEDIA_EDGE_SECONDS = 0.05
+
+
+def media_edge(start: float, end: float, stream_end: float | None) -> str | None:
+    """Mark intervals touching a stream's first or last 0.05 s (lead-in or tail)."""
+    at_start = start <= MEDIA_EDGE_SECONDS
+    at_end = stream_end is not None and end >= stream_end - MEDIA_EDGE_SECONDS
+    if at_start and at_end:
+        return "whole"
+    return "start" if at_start else "end" if at_end else None

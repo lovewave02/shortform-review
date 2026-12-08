@@ -65,14 +65,14 @@ class ReportTests(unittest.TestCase):
         report.findings.append(Finding("warning", "media.silence", "pause", 1, 2))
         report.finalize()
         payload = report.to_dict()
-        self.assertEqual(payload["schema_version"], "1.1")
+        self.assertEqual(payload["schema_version"], "1.2")
         self.assertEqual(set(payload["findings"][0]), {
-            "severity", "rule", "message", "start_seconds", "end_seconds", "cue", "id", "subtitle_context"})
+            "severity", "rule", "message", "start_seconds", "end_seconds", "cue", "id", "subtitle_context", "media_edge"})
 
     def test_json_and_html_written_to_new_directory(self):
         paths = write_reports(self.report(), self.root / "new")
         self.assertEqual([path.name for path in paths], ["report.json", "report.html"])
-        self.assertEqual(json.loads(paths[0].read_text())["schema_version"], "1.1")
+        self.assertEqual(json.loads(paths[0].read_text())["schema_version"], "1.2")
         self.assertIn("Coverage and limits", paths[1].read_text())
 
     def test_collision_preserves_existing_content(self):

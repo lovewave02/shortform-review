@@ -5,8 +5,8 @@ from pathlib import Path
 import stat
 
 from . import media
-from .models import Check, Finding, ReviewOptions, ReviewReport, Source
-from .rules import subtitle_context, subtitle_findings
+from .models import DETECTORS, Check, Finding, ReviewOptions, ReviewReport, Source
+from .rules import media_edge, subtitle_context, subtitle_findings
 from .srt import parse_srt
 
 MAX_SRT_BYTES = 10 * 1024 * 1024
@@ -87,7 +87,13 @@ def review(video: str | Path, subtitles: str | Path | None = None,
         except OSError:
             report.checks.append(Check("subtitles", "error", "The SRT could not be read."))
 
-    for detector in ("black", "silence"):
+    descriptions = {
+        "black": "Near-black video",
+        "silence": "Audio below the configured silence threshold",
+        "uizone": (f"Visible detail in the bottom {1 - options.ui_zone_top:.0%} of the frame, "
+                   "which platform overlays such as the channel name or title may cover"),
+    }
+    for detector in DETECTORS:
         if detector not in options.detect:
             report.checks.append(Check(detector, "skipped", "Detector was not requested."))
         elif report.media is None:
@@ -97,13 +103,17 @@ def review(video: str | Path, subtitles: str | Path | None = None,
         else:
             try:
                 spans = media.detect(paths["video"], detector, report.media, options, report.tool_versions)
+                stream_end = (report.media.audio_duration_seconds if detector == "silence"
+                              else report.media.video_duration_seconds)
                 for start, end in spans:
-                    description = "Near-black video" if detector == "black" else "Audio below the configured silence threshold"
-                    finding = Finding("warning", f"media.{detector}", f"{description}; review whether this interval is intentional.", start, end)
+                    finding = Finding("warning", "media.ui_zone" if detector == "uizone" else f"media.{detector}",
+                                      f"{descriptions[detector]}; review whether this interval is intentional.", start, end)
                     if detector == "silence" and checked_cues is not None:
                         finding.subtitle_context = subtitle_context(start, end, checked_cues)
+                    finding.media_edge = media_edge(start, end, stream_end)
                     report.findings.append(finding)
-                report.checks.append(Check(detector, "executed", f"Decoded the selected {'video' if detector == 'black' else 'audio'} stream; found {len(spans)} review candidate(s)."))
+                stream = "audio" if detector == "silence" else "video"
+                report.checks.append(Check(detector, "executed", f"Decoded the selected {stream} stream; found {len(spans)} review candidate(s)."))
             except media.MediaError as error:
                 report.checks.append(Check(detector, "error", str(error)))
 

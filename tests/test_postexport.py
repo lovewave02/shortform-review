@@ -43,6 +43,8 @@ class PostExportTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(summary["status"], "HOLD_REVIEW_NOT_RUN")
         self.assertIn("not found", summary["reason"])
+        self.assertEqual(line["follow_up"], ["resolve_incomplete_review"])
+        self.assertFalse(line["srt_supplied"])
 
     def test_unreadable_media_is_incomplete_and_keeps_reports(self):
         video = self.root / "broken.mp4"
@@ -86,7 +88,27 @@ class PostExportTests(unittest.TestCase):
         with contextlib.redirect_stdout(output):
             code = postexport.main([str(self.root / "v.mp4"), "--runs-root", str(blocker / "runs")])
         self.assertEqual(code, 2)
-        self.assertEqual(json.loads(output.getvalue())["status"], "HOLD_REVIEW_NOT_RUN")
+        line = json.loads(output.getvalue())
+        self.assertEqual(line["status"], "HOLD_REVIEW_NOT_RUN")
+        self.assertEqual(line["follow_up"], ["resolve_incomplete_review"])
+        self.assertFalse(line["srt_supplied"])
+
+    def test_summary_write_failure_adds_incomplete_follow_up(self):
+        out = self.root / "report"
+        out.mkdir()
+        (out / "report.json").write_text("{}")
+        output = io.StringIO()
+        with unittest.mock.patch.object(postexport, "reserve_run", return_value=(out, self.root / "summary.json")), \
+                unittest.mock.patch.object(postexport, "find_cli", return_value="unused"), \
+                unittest.mock.patch.object(postexport.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)), \
+                unittest.mock.patch.object(postexport, "summarize", return_value={"status": postexport.COMPLETE}), \
+                unittest.mock.patch.object(Path, "write_text", side_effect=OSError("disk full")), \
+                contextlib.redirect_stdout(output):
+            code = postexport.main(["unused.mp4", "--runs-root", str(self.root)])
+        line = json.loads(output.getvalue())
+        self.assertEqual(code, 2)
+        self.assertEqual(line["status"], postexport.NOT_RUN)
+        self.assertEqual(line["follow_up"], ["resolve_incomplete_review"])
 
     def test_report_write_failure_is_not_complete(self):
         out = self.root / "run"
@@ -127,7 +149,40 @@ class PostExportTests(unittest.TestCase):
         self.assertEqual(summary["checks"]["subtitles"], "executed")
         self.assertTrue(Path(summary["report_html"]).parent.name.startswith("run-x-"))
         self.assertEqual(line["status"], "PASS_REVIEW_COMPLETE")
+        self.assertEqual(line["checks"]["subtitles"], "executed")
+        self.assertTrue(line["srt_supplied"])
+        self.assertEqual(line["follow_up"], ["review_candidates_in_report_html"])
 
+        # A caller that retains only stdout must still see the missing coverage.
+        code, line, summary = self.run_helper(video, "--runs-root", self.root / "runs", "--bin", self.cli)
+        self.assertEqual(code, 0)
+        self.assertFalse(line["srt_supplied"])
+        self.assertEqual(line["checks"]["subtitles"], "skipped")
+        self.assertEqual(line["follow_up"], ["review_candidates_in_report_html", "review_skipped_check:subtitles"])
+        self.assertEqual(line["follow_up"], summary["follow_up"])
+
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg and ffprobe are required")
+    def test_uizone_request_and_band_option_reach_the_review(self):
+        video = self.root / "layout.mp4"
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=64x128:r=10:d=2",
+                        "-vf", "drawbox=x=4:y=110:w=40:h=6:c=white:t=fill", "-c:v", "mpeg4", "-q:v", "2",
+                        str(video)], check=True, capture_output=True, timeout=20)
+        code, line, summary = self.run_helper(video, "--runs-root", self.root / "runs", "--bin", self.cli,
+                                              "--detect", "uizone")
+        self.assertEqual(code, 0, summary)
+        self.assertEqual(summary["candidates_by_rule"], {"media.ui_zone": 1})
+        self.assertEqual(summary["media_edge"], {"whole": 1})
+        # black/silence were not requested, so they are not reported as coverage gaps.
+        self.assertEqual(line["follow_up"], ["review_candidates_in_report_html", "review_skipped_check:subtitles"])
+        report = json.loads(Path(summary["report_json"]).read_text())
+        self.assertEqual(report["options"]["ui_zone_top"], 0.8)
+
+        code, line, summary = self.run_helper(video, "--runs-root", self.root / "runs", "--bin", self.cli,
+                                              "--detect", "uizone", "--ui-zone-top", "0.95")
+        self.assertEqual(code, 0, summary)
+        self.assertEqual(summary["state"], "clean", summary)
+        self.assertEqual(json.loads(Path(summary["report_json"]).read_text())["options"]["ui_zone_top"], 0.95)
 
 if __name__ == "__main__":
     unittest.main()
